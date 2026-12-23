@@ -1202,50 +1202,126 @@ public final class HyperOsCardFactory {
         final Drawable playIcon = drawable(r, "ic_media_play_button");
         final Drawable pauseIcon = drawable(r, "ic_media_pause_button");
         final Drawable seamlessFallback = drawable(r, "ic_media_seamless");
+        final TextView titleView = (TextView)find(r, body, "header_title");
+        final TextView artistView = (TextView)find(r, body, "header_artist");
+        final ImageView seamlessImage = (ImageView)find(r, body, "media_seamless_image");
+        final View seamlessText = find(r, body, "media_seamless_text");
+        final TextView elapsedView = (TextView)find(r, body, "media_elapsed_time");
+        final TextView totalView = (TextView)find(r, body, "media_total_time");
+        final View[] actionViews = new View[5];
+        for (int slot = 0; slot < 5; slot++) actionViews[slot] = find(r, body, "action" + slot);
+        if (seamlessText != null) seamlessText.setVisibility(View.GONE);
         card.bindings.add(new Binding() {
             Bitmap previousArt;
+            CharSequence lastTitle, lastSubtitle, lastRouteDesc;
+            boolean lastPlaying, hasBound, lastSeamlessVisible;
+            long lastElapsedSec = Long.MIN_VALUE, lastDurationSec = Long.MIN_VALUE;
+            int lastSeekProgress = -1;
+            boolean lastSeekEnabled;
+            Drawable lastRouteIcon;
             final Drawable[] icons = new Drawable[5];
+            final boolean[] shown = new boolean[5];
+            final CharSequence[] descs = new CharSequence[5];
             @Override public void update(long now) {
-                if (background != null) background.bind(card.item.art, card.item.playing);
-                text(r, body, "header_title", card.item.title, 0xe5ffffff);
-                text(r, body, "header_artist", card.item.subtitle, 0x80ffffff);
+                IslandItem it = card.item;
+                if (background != null && (!hasBound || previousArt != it.art || lastPlaying != it.playing)) {
+                    background.bind(it.art, it.playing);
+                }
+                if (!hasBound || !TextUtils.equals(lastTitle, it.title)) {
+                    lastTitle = it.title;
+                    text(titleView, it.title, 0xe5ffffff);
+                }
+                if (!hasBound || !TextUtils.equals(lastSubtitle, it.subtitle)) {
+                    lastSubtitle = it.subtitle;
+                    text(artistView, it.subtitle, 0x80ffffff);
+                }
                 if (seamless != null) {
-                    seamless.setVisibility(card.item.trailingTap == null ? View.GONE : View.VISIBLE);
-                    seamless.setEnabled(card.item.trailingTap != null);
-                    gone(r, body, "media_seamless_text");
-                    seamless.setContentDescription(card.item.trailingText == null ? "Audio output" : card.item.trailingText);
-                    Drawable routeIcon = card.item.rightImage != null ? card.item.rightImage : seamlessFallback;
-                    if (routeIcon != null) image(find(r, body, "media_seamless_image"), routeIcon);
-                }
-                if (album != null && previousArt != card.item.art) {
-                    previousArt = card.item.art; album.setImageBitmap(previousArt);
-                }
-                long elapsed = card.item.currentMediaPosition(now);
-                text(r, body, "media_elapsed_time", elapsed >= 0 ? duration(elapsed) : null, 0x66ffffff);
-                text(r, body, "media_total_time", card.item.mediaDuration > 0 ? duration(card.item.mediaDuration) : null, 0x66ffffff);
-                if (seek != null) {
-                    seek.setEnabled(card.item.mediaSeek != null && card.item.mediaDuration > 0);
-                    if (!seek.isPressed() && card.item.mediaDuration > 0) seek.setProgress((int)Math.min(10000, Math.max(0, elapsed) * 10000 / card.item.mediaDuration));
-                }
-                for (int slot = 0; slot < 5; slot++) {
-                    View button = find(r, body, "action" + slot);
-                    if (button == null) continue;
-                    Runnable callback = mediaAction(card, slot);
-                    Drawable icon = slot == 1 ? previousIcon : slot == 2 ? card.item.playing ? pauseIcon : playIcon : slot == 3 ? nextIcon : null;
-                    if (slot == 0 && card.item.mediaCustom.size() > 0) icon = card.item.mediaCustom.get(0).icon;
-                    if (slot == 4 && card.item.mediaCustom.size() > 1) icon = card.item.mediaCustom.get(1).icon;
-                    boolean show = callback != null && ((slot != 0 && slot != 4) || icon != null);
-                    button.setVisibility(show ? View.VISIBLE : View.GONE); button.setEnabled(show);
-                    if (button instanceof ImageView && icon != icons[slot]) {
-                        icons[slot] = icon; ((ImageView)button).setImageDrawable(icon);
+                    boolean sVis = it.trailingTap != null;
+                    if (!hasBound || lastSeamlessVisible != sVis) {
+                        lastSeamlessVisible = sVis;
+                        seamless.setVisibility(sVis ? View.VISIBLE : View.GONE);
+                        seamless.setEnabled(sVis);
                     }
-                    button.setContentDescription(slot == 1 ? "Previous" : slot == 2 ? card.item.playing ? "Pause" : "Play" : slot == 3 ? "Next" :
-                            slot == 0 && card.item.mediaCustom.size() > 0 ? card.item.mediaCustom.get(0).title : slot == 4 && card.item.mediaCustom.size() > 1 ? card.item.mediaCustom.get(1).title : null);
+                    CharSequence sDesc = it.trailingText == null ? "Audio output" : it.trailingText;
+                    if (!hasBound || !TextUtils.equals(lastRouteDesc, sDesc)) {
+                        lastRouteDesc = sDesc;
+                        seamless.setContentDescription(sDesc);
+                    }
+                    Drawable routeIcon = it.rightImage != null ? it.rightImage : seamlessFallback;
+                    if (routeIcon != null && (!hasBound || lastRouteIcon != routeIcon)) {
+                        lastRouteIcon = routeIcon;
+                        image(seamlessImage, routeIcon);
+                    }
                 }
+                if (album != null && (!hasBound || previousArt != it.art)) {
+                    previousArt = it.art;
+                    album.setImageBitmap(previousArt);
+                }
+                long elapsed = it.currentMediaPosition(now);
+                long elapsedSec = elapsed >= 0 ? elapsed / 1000L : -1L;
+                if (!hasBound || elapsedSec != lastElapsedSec) {
+                    lastElapsedSec = elapsedSec;
+                    text(elapsedView, elapsedSec >= 0 ? duration(elapsed) : null, 0x66ffffff);
+                }
+                long durationSec = it.mediaDuration > 0 ? it.mediaDuration / 1000L : -1L;
+                if (!hasBound || durationSec != lastDurationSec) {
+                    lastDurationSec = durationSec;
+                    text(totalView, it.mediaDuration > 0 ? duration(it.mediaDuration) : null, 0x66ffffff);
+                }
+                if (seek != null) {
+                    boolean sEn = it.mediaSeek != null && it.mediaDuration > 0;
+                    if (!hasBound || sEn != lastSeekEnabled) {
+                        lastSeekEnabled = sEn;
+                        seek.setEnabled(sEn);
+                    }
+                    if (!seek.isPressed() && it.mediaDuration > 0) {
+                        int prog = (int)Math.min(10000, Math.max(0, elapsed) * 10000 / it.mediaDuration);
+                        if (!hasBound || prog != lastSeekProgress) {
+                            lastSeekProgress = prog;
+                            seek.setProgress(prog);
+                        }
+                    }
+                }
+                boolean stateChanged = !hasBound || lastPlaying != it.playing;
+                for (int slot = 0; slot < 5; slot++) {
+                    View button = actionViews[slot];
+                    if (button == null) continue;
+                    boolean hasCallback = slot == 1 ? it.mediaPrev != null
+                        : slot == 2 ? it.mediaPlayPause != null
+                        : slot == 3 ? it.mediaNext != null
+                        : hasCustomMediaAction(it, slot == 0 ? 0 : 1);
+                    Drawable icon = slot == 1 ? previousIcon : slot == 2 ? (it.playing ? pauseIcon : playIcon) : slot == 3 ? nextIcon : null;
+                    if (slot == 0 && it.mediaCustom.size() > 0) icon = it.mediaCustom.get(0).icon;
+                    if (slot == 4 && it.mediaCustom.size() > 1) icon = it.mediaCustom.get(1).icon;
+                    boolean show = hasCallback && ((slot != 0 && slot != 4) || icon != null);
+                    if (stateChanged || shown[slot] != show) {
+                        shown[slot] = show;
+                        button.setVisibility(show ? View.VISIBLE : View.GONE);
+                        button.setEnabled(show);
+                    }
+                    if (button instanceof ImageView && (!hasBound || icon != icons[slot])) {
+                        icons[slot] = icon;
+                        ((ImageView)button).setImageDrawable(icon);
+                    }
+                    CharSequence desc = slot == 1 ? "Previous" : slot == 2 ? (it.playing ? "Pause" : "Play") : slot == 3 ? "Next"
+                        : slot == 0 && it.mediaCustom.size() > 0 ? it.mediaCustom.get(0).title
+                        : slot == 4 && it.mediaCustom.size() > 1 ? it.mediaCustom.get(1).title : null;
+                    if (!hasBound || !TextUtils.equals(descs[slot], desc)) {
+                        descs[slot] = desc;
+                        button.setContentDescription(desc);
+                    }
+                }
+                lastPlaying = it.playing;
+                hasBound = true;
             }
         });
         card.ticking = card.item.playing;
         card.add(body);
+    }
+    private static boolean hasCustomMediaAction(IslandItem item, int custom) {
+        if (custom >= item.mediaCustom.size()) return false;
+        IslandItem.Action action = item.mediaCustom.get(custom);
+        return action.intent != null || action.runnable != null;
     }
     private static Runnable mediaAction(final Card card, int slot) {
         final IslandItem item = card.item;

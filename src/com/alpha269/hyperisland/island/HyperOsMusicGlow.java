@@ -2,6 +2,8 @@ package com.alpha269.hyperisland.island;
 
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
@@ -36,10 +38,28 @@ public final class HyperOsMusicGlow {
     private boolean available;
     private boolean errorLogged;
 
-    private RuntimeShader textureShader;
+    private static final int TEX_W = 60;
+    private static final int TEX_H = 37;
+    private static final float[] UV_X = new float[TEX_W];
+    private static final float[] UV_Y = new float[TEX_H];
+    static {
+        for (int x = 0; x < TEX_W; x++) {
+            float vU = (x + 0.5f) / TEX_W;
+            UV_X[x] = (-0.75f + 1.5f * vU) * 0.8f;
+        }
+        for (int y = 0; y < TEX_H; y++) {
+            float vV = 1.0f - (y + 0.5f) / TEX_H;
+            UV_Y[y] = (0.465625f * (1.0f - 2.0f * vV)) * 2.9644097222f * 0.8f;
+        }
+    }
+
     private RuntimeShader bgShader;
     private RuntimeShader fgShader;
     private Shader emptyShader;
+    private Bitmap[] texBitmaps;
+    private BitmapShader[] texShaders;
+    private final int[] texPixels = new int[TEX_W * TEX_H];
+    private int texIndex;
     private Paint bgPaint;
     private Paint fgPaint;
 
@@ -79,31 +99,32 @@ public final class HyperOsMusicGlow {
             }
 
             String[] sources = loadAssets(new String[]{
-                "light_texture.agsl", "light_background.agsl", "light_foreground.agsl"
+                "light_background.agsl", "light_foreground.agsl"
             });
-            String textureSource = sources[0];
-            String bgSource = sources[1];
-            String fgSource = sources[2];
+            String bgSource = sources[0];
+            String fgSource = patchForegroundEarlyExit(sources[1]);
 
-            textureShader = new RuntimeShader(textureSource);
             bgShader = new RuntimeShader(bgSource);
             fgShader = new RuntimeShader(fgSource);
             emptyShader = new RuntimeShader(TRANSPARENT_SHADER);
 
-            // Link texture uTex1 into bg and fg, bind unused uTex to transparent Shader
-            textureShader.setInputShader("uTex", emptyShader);
+            texBitmaps = new Bitmap[3];
+            texShaders = new BitmapShader[3];
+            for (int i = 0; i < 3; i++) {
+                texBitmaps[i] = Bitmap.createBitmap(TEX_W, TEX_H, Bitmap.Config.ARGB_8888);
+                texShaders[i] = new BitmapShader(texBitmaps[i], Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+                texShaders[i].setFilterMode(BitmapShader.FILTER_MODE_LINEAR);
+            }
+
             bgShader.setInputShader("uTex", emptyShader);
-            bgShader.setInputShader("uTex1", textureShader);
+            bgShader.setInputBuffer("uTex1", texShaders[0]);
             fgShader.setInputShader("uTex", emptyShader);
-            fgShader.setInputShader("uTex1", textureShader);
+            fgShader.setInputBuffer("uTex1", texShaders[0]);
 
-            // Set fixed / default uniforms
-            textureShader.setFloatUniform("uResolution", 60.0f, 37.0f);
-
-            fgShader.setFloatUniform("uInputResolution", 60.0f, 37.0f);
+            fgShader.setFloatUniform("uInputResolution", (float) TEX_W, (float) TEX_H);
             fgShader.setFloatUniform("uEdgeHighlightDim", 0.0f);
 
-            bgShader.setFloatUniform("uInputResolution", 60.0f, 37.0f);
+            bgShader.setFloatUniform("uInputResolution", (float) TEX_W, (float) TEX_H);
             bgShader.setFloatUniform("uEdgeHighlightDim", 0.0f);
             bgShader.setFloatUniform("uLightness", 0.8f);
             bgShader.setFloatUniform("uOrigin", 0.0f, 1.35f);
@@ -233,11 +254,33 @@ public final class HyperOsMusicGlow {
         }
     }
 
+    private static String patchForegroundEarlyExit(String source) {
+        if (source == null) return null;
+        String anchor = "half4 color = uTex1.eval(st * uInputResolution);";
+        int idx = source.indexOf(anchor);
+        if (idx < 0) return source;
+        // staticPower is always 1.0 and flickerPower <= 1.0, so power <= 1.0 everywhere.
+        // Reject dead interior pixels before sampling uTex1 or computing luminance/pow/atan.
+        String guard = "half _preR = mix(20.0, 40.0, uEdgeHighlightProgress);\n"
+            + "    if (drawInnerGlowRoundedRect(uv, _preR, 1.0) <= 0.00001) { return half4(0.,0.,0.,0.); }\n    ";
+        return source.substring(0, idx) + guard + source.substring(idx);
+    }
+
     public void release() {
         if (nativeHandle != 0) {
             HyperOsNative.nativeDestroyGlow(nativeHandle);
             nativeHandle = 0;
         }
+        if (texBitmaps != null) {
+            for (int i = 0; i < texBitmaps.length; i++) {
+                if (texBitmaps[i] != null && !texBitmaps[i].isRecycled()) {
+                    texBitmaps[i].recycle();
+                }
+                texBitmaps[i] = null;
+            }
+            texBitmaps = null;
+        }
+        texShaders = null;
         available = false;
         running = false;
         currentOwnerKey = null;
@@ -270,13 +313,66 @@ public final class HyperOsMusicGlow {
         System.arraycopy(packet, 8, lights, 0, 22);
         System.arraycopy(packet, 30, colors, 0, 33);
 
-        textureShader.setFloatUniform("uLights", lights);
-        textureShader.setFloatUniform("uLightColors", colors);
-        textureShader.setFloatUniform("uPower", packet[1]);
-        textureShader.setFloatUniform("uLightness", packet[2]);
-        textureShader.setFloatUniform("uTime", packet[0]);
+        // Evaluate the exact 11-light light_texture.agsl once at 60x37 on CPU (~0.05ms)
+        // instead of per-pixel across the full expanded card twice per frame on GPU.
+        if (packet[5] > 0.001f || packet[6] > 0.001f) {
+            updateLightTexture(packet[1], packet[2]);
+        }
 
         return running;
+    }
+
+    private void updateLightTexture(float power, float lightness) {
+        if (texBitmaps == null || texShaders == null) return;
+        float mixValue = 0.75f + 0.025f * lightness;
+        float brightness = 1.0f + power * 0.2f;
+        int idx = 0;
+        for (int y = 0; y < TEX_H; y++) {
+            float uvY = UV_Y[y];
+            for (int x = 0; x < TEX_W; x++) {
+                float uvX = UV_X[x];
+                float cr = 0.0f;
+                float cg = 0.5884f;
+                float cb = 1.0f;
+                for (int i = 0; i < 11; i++) {
+                    int li = i * 2;
+                    float dx = lights[li] - uvX;
+                    float dy = lights[li + 1] - uvY;
+                    float factor = 1.0f - (float) Math.sqrt(dx * dx + dy * dy);
+                    if (factor > 0.0f) {
+                        if (factor > 1.0f) factor = 1.0f;
+                        float s = factor * factor * (3.0f - 2.0f * factor);
+                        float inv = 1.0f - s;
+                        int ci = i * 3;
+                        cr = cr * inv + colors[ci] * s;
+                        cg = cg * inv + colors[ci + 1] * s;
+                        cb = cb * inv + colors[ci + 2] * s;
+                    }
+                }
+                if (cr > 1.0f) cr = 1.0f;
+                if (cg > 1.0f) cg = 1.0f;
+                if (cb > 1.0f) cb = 1.0f;
+                float lum = cr * 0.2126f + cg * 0.7153f + cb * 0.0722f;
+                float mr = (lum + (cr - lum) * brightness) * mixValue;
+                float mg = (lum + (cg - lum) * brightness) * mixValue;
+                float mb = (lum + (cb - lum) * brightness) * mixValue;
+                int r = mr <= 0f ? 0 : mr >= 1f ? 255 : (int) (mr * 255.0f + 0.5f);
+                int g = mg <= 0f ? 0 : mg >= 1f ? 255 : (int) (mg * 255.0f + 0.5f);
+                int b = mb <= 0f ? 0 : mb >= 1f ? 255 : (int) (mb * 255.0f + 0.5f);
+                texPixels[idx++] = 0xff000000 | (r << 16) | (g << 8) | b;
+            }
+        }
+        int slot = texIndex;
+        texIndex = (slot + 1) % 3;
+        Bitmap bmp = texBitmaps[slot];
+        if (bmp == null || bmp.isRecycled()) return;
+        bmp.setPixels(texPixels, 0, TEX_W, 0, 0, TEX_W, TEX_H);
+        // Recreate the lightweight shader wrapper so HWUI/Skia binds the updated Bitmap generationId.
+        BitmapShader shader = new BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+        shader.setFilterMode(BitmapShader.FILTER_MODE_LINEAR);
+        texShaders[slot] = shader;
+        bgShader.setInputBuffer("uTex1", shader);
+        fgShader.setInputBuffer("uTex1", shader);
     }
 
     public void drawBackground(Canvas canvas, RectF outline, float radius, float visibleAlpha, float density) {

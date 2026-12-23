@@ -158,12 +158,20 @@ public final class HyperIslandWindow implements HyperIslandController.WindowAdap
     }
     @Override public void setSuppressed(boolean suppressed){if(island!=null)island.setSuppressed(suppressed);}
     @Override public void setShadeExpansion(float expansion){if(island!=null)island.setShadeFraction(expansion);}
+    private long lastTouchInvalidateMs;
+    private boolean lastExpandedState;
+
     @Override public void setHeight(int pixels) {
         if(island==null||root==null||parameters==null)return;
         int target=pixels;
-        if((island.isExpanded()||island.isLaunchActive())&&displayHeight>0)target=Math.max(target,displayHeight);
-        int height=Math.max(1,target);if(parameters.height==height)return;
+        boolean expandedNow=island.isExpanded();
+        if((expandedNow||island.isLaunchActive())&&displayHeight>0)target=Math.max(target,displayHeight);
+        int height=Math.max(1,target);
+        int watchFlag=WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
+        boolean watchChanged=((parameters.flags&watchFlag)!=0)!=expandedNow;
+        if(parameters.height==height&&!watchChanged)return;
         parameters.height=height;
+        if(expandedNow)parameters.flags|=watchFlag;else parameters.flags&=~watchFlag;
         if(attached)try{manager.updateViewLayout(root,parameters);}
             catch(RuntimeException failure){android.util.Log.w("HyperIslandWindow","Window resize failed",failure);}
     }
@@ -189,7 +197,16 @@ public final class HyperIslandWindow implements HyperIslandController.WindowAdap
             if(attached)try{manager.updateViewLayout(root,parameters);}catch(RuntimeException failure){android.util.Log.w("HyperIslandWindow","Touch policy update failed",failure);}
         }
         island.getTouchRegion(scratchRegion);
-        if(!scratchRegion.equals(touchRegion)){touchRegion.set(scratchRegion);root.invalidate();}
+        if(!scratchRegion.equals(touchRegion)){
+            long now=android.os.SystemClock.uptimeMillis();
+            boolean flipped=watch!=lastExpandedState;
+            if(flipped||now-lastTouchInvalidateMs>=80L){
+                lastExpandedState=watch;
+                lastTouchInvalidateMs=now;
+                touchRegion.set(scratchRegion);
+                root.invalidate();
+            }
+        }
     }
     @Override public void onConfigurationChanged(){configureGeometry();}
     @Override public void onInsetsChanged(){configureGeometry();}

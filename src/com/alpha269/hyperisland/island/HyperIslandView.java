@@ -729,7 +729,10 @@ public final class HyperIslandView extends FrameLayout implements Choreographer.
                 if(snapshot!=null)snapshot.setActive(false);layoutGeometry();
             }
             boolean animating=activeMask!=0||smallActiveMask!=0||tertiaryActiveMask!=0||launchStarted;
-            setCardHardwareLayer(card!=null&&activeMask!=0);
+            // Media cards contain HyperOsMusicBackground's constantly-invalidating hardware ShaderLayer.
+            // Wrapping them in a parent hardware layer forces HWUI to re-rasterize the entire card every frame.
+            boolean useHwLayer=card!=null&&activeMask!=0&&(expandedItem==null||!expandedItem.isMedia);
+            setCardHardwareLayer(useHwLayer);
             if(snapshot!=null)snapshot.setAnimating(animating);
             if(animating)reportPerfHint(predicted,System.nanoTime()-frameWorkStart);
             if(activeMask!=0 || smallActiveMask!=0 || tertiaryActiveMask!=0 || absorbStartNanos!=0L || commitPending || card!=null && card.needsFrames() || mainCompact!=null&&mainCompact.needsFrames()
