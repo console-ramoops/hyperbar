@@ -56,6 +56,10 @@ public final class HyperOsBlurLayer extends FrameLayout {
     private static Method build;
     private static Method semSetBlurInfo;
     private static Method drawableCorner;
+    private static Object semWmManager;
+    private static Method semScreenshotMethod;
+    private static int[] workerPixels, workerScratch, workerRedSum, workerGreenSum, workerBlueSum, workerQuotient;
+    private static int workerDivisor;
 
     private final Slot slot;
     private final boolean crossWindowBlur;
@@ -232,11 +236,17 @@ public final class HyperOsBlurLayer extends FrameLayout {
             Bitmap blurred = null;
             Throwable failure = null;
             try {
-                Class<?> wmClass = Class.forName("com.samsung.android.view.SemWindowManager", true, loader);
-                Object manager = wmClass.getMethod("getInstance").invoke(null);
-                Method screenshot = wmClass.getMethod("screenshot",
-                    int.class, int.class, boolean.class, Rect.class, int.class, int.class,
-                    boolean.class, int.class, boolean.class);
+                Object manager = semWmManager;
+                Method screenshot = semScreenshotMethod;
+                if (screenshot == null) {
+                    Class<?> wmClass = Class.forName("com.samsung.android.view.SemWindowManager", true, loader);
+                    manager = wmClass.getMethod("getInstance").invoke(null);
+                    screenshot = wmClass.getMethod("screenshot",
+                        int.class, int.class, boolean.class, Rect.class, int.class, int.class,
+                        boolean.class, int.class, boolean.class);
+                    semWmManager = manager;
+                    semScreenshotMethod = screenshot;
+                }
                 Bitmap shot = (Bitmap) screenshot.invoke(manager, displayId, 2000, false,
                     new Rect(), w, h, false, 0, true);
                 if (shot == null) throw new IllegalStateException("No screenshot");
@@ -245,9 +255,22 @@ public final class HyperOsBlurLayer extends FrameLayout {
                 if (readable == null) throw new IllegalStateException("Unreadable screenshot");
                 try {
                     int iw = readable.getWidth(), ih = readable.getHeight();
-                    int[] pixels = new int[iw * ih];
+                    int len = iw * ih;
+                    int[] pixels = workerPixels;
+                    if (pixels == null || pixels.length != len) {
+                        pixels = new int[len];
+                        workerPixels = pixels;
+                    }
                     readable.getPixels(pixels, 0, iw, 0, 0, iw, ih);
-                    blurPixels(pixels, iw, ih, CAPTURED_BOX_RADIUS);
+                    if (HyperOsNative.isLoaded()) {
+                        try {
+                            HyperOsNative.nativeBlurArgb(pixels, iw, ih, CAPTURED_BOX_RADIUS);
+                        } catch (Throwable ignored) {
+                            blurPixelsInternal(pixels, iw, ih, CAPTURED_BOX_RADIUS, true);
+                        }
+                    } else {
+                        blurPixelsInternal(pixels, iw, ih, CAPTURED_BOX_RADIUS, true);
+                    }
                     blurred = Bitmap.createBitmap(pixels, iw, ih, Bitmap.Config.ARGB_8888);
                 } finally {
                     if (readable != shot) readable.recycle();
@@ -282,40 +305,99 @@ public final class HyperOsBlurLayer extends FrameLayout {
 
     /** Fast separable 3-pass box blur (exact ColorOS SnapshotPixels parity) for 1/4-res capture. */
     public static int[] blurPixels(int[] pixels, int width, int height, int radius) {
+        return blurPixelsInternal(pixels, width, height, radius, false);
+    }
+
+    private static int[] blurPixelsInternal(int[] pixels, int width, int height, int radius, boolean reuseWorkerBuffers) {
         if (width < 1 || height < 1 || pixels == null || pixels.length != width * height) {
             throw new IllegalArgumentException("Invalid blur dimensions");
         }
         int r = Math.max(1, Math.min(32, radius));
-        int[] scratch = new int[pixels.length];
+        int length = pixels.length;
+        int divisor = r * 2 + 1;
+        int[] scratch;
+        int[] redSum;
+        int[] greenSum;
+        int[] blueSum;
+        int[] quotient;
+        if (reuseWorkerBuffers) {
+            scratch = workerScratch != null && workerScratch.length == length ? workerScratch : (workerScratch = new int[length]);
+            redSum = workerRedSum != null && workerRedSum.length == width ? workerRedSum : (workerRedSum = new int[width]);
+            greenSum = workerGreenSum != null && workerGreenSum.length == width ? workerGreenSum : (workerGreenSum = new int[width]);
+            blueSum = workerBlueSum != null && workerBlueSum.length == width ? workerBlueSum : (workerBlueSum = new int[width]);
+            quotient = workerDivisor == divisor && workerQuotient != null ? workerQuotient : buildQuotientLut(divisor);
+            workerQuotient = quotient;
+            workerDivisor = divisor;
+        } else {
+            scratch = new int[length];
+            redSum = new int[width];
+            greenSum = new int[width];
+            blueSum = new int[width];
+            quotient = buildQuotientLut(divisor);
+        }
         for (int pass = 0; pass < 3; pass++) {
-            sweep(pixels, scratch, width, height, r, true);
-            sweep(scratch, pixels, width, height, r, false);
+            sweepHorizontal(pixels, scratch, width, height, r, quotient);
+            sweepVertical(scratch, pixels, width, height, r, redSum, greenSum, blueSum, quotient);
         }
         return pixels;
     }
 
-    private static void sweep(int[] src, int[] dst, int width, int height, int radius, boolean horizontal) {
-        int lines = horizontal ? height : width;
-        int length = horizontal ? width : height;
-        int stride = horizontal ? 1 : width;
-        int divisor = radius * 2 + 1;
-        for (int line = 0; line < lines; line++) {
-            int base = horizontal ? line * width : line;
+    private static int[] buildQuotientLut(int divisor) {
+        int maxSum = 255 * divisor;
+        int[] lut = new int[maxSum + 1];
+        for (int s = 0; s <= maxSum; s++) lut[s] = s / divisor;
+        return lut;
+    }
+
+    private static void sweepHorizontal(int[] src, int[] dst, int width, int height, int radius, int[] lut) {
+        int lastX = width - 1;
+        for (int y = 0; y < height; y++) {
+            int base = y * width;
             int red = 0, green = 0, blue = 0;
             for (int x = -radius; x <= radius; x++) {
-                int c = src[base + clamp(x, length) * stride];
+                int c = src[base + clamp(x, width)];
                 red += (c >>> 16) & 255;
                 green += (c >>> 8) & 255;
                 blue += c & 255;
             }
-            for (int x = 0; x < length; x++) {
-                dst[base + x * stride] = 0xff000000
-                    | ((red / divisor) << 16) | ((green / divisor) << 8) | (blue / divisor);
-                int leaving = src[base + clamp(x - radius, length) * stride];
-                int entering = src[base + clamp(x + radius + 1, length) * stride];
+            for (int x = 0; x < width; x++) {
+                dst[base + x] = 0xff000000 | (lut[red] << 16) | (lut[green] << 8) | lut[blue];
+                int leaving = src[base + Math.max(0, x - radius)];
+                int entering = src[base + Math.min(lastX, x + radius + 1)];
                 red += ((entering >>> 16) & 255) - ((leaving >>> 16) & 255);
                 green += ((entering >>> 8) & 255) - ((leaving >>> 8) & 255);
                 blue += (entering & 255) - (leaving & 255);
+            }
+        }
+    }
+
+    /** Contiguous row-order vertical pass matching pixels.rs for better CPU cache locality. */
+    private static void sweepVertical(int[] src, int[] dst, int width, int height, int radius,
+                                      int[] redSum, int[] greenSum, int[] blueSum, int[] lut) {
+        java.util.Arrays.fill(redSum, 0);
+        java.util.Arrays.fill(greenSum, 0);
+        java.util.Arrays.fill(blueSum, 0);
+        int lastY = height - 1;
+        for (int y = -radius; y <= radius; y++) {
+            int base = clamp(y, height) * width;
+            for (int x = 0; x < width; x++) {
+                int c = src[base + x];
+                redSum[x] += (c >>> 16) & 255;
+                greenSum[x] += (c >>> 8) & 255;
+                blueSum[x] += c & 255;
+            }
+        }
+        for (int y = 0; y < height; y++) {
+            int base = y * width;
+            int leavingBase = Math.max(0, y - radius) * width;
+            int enteringBase = Math.min(lastY, y + radius + 1) * width;
+            for (int x = 0; x < width; x++) {
+                dst[base + x] = 0xff000000 | (lut[redSum[x]] << 16) | (lut[greenSum[x]] << 8) | lut[blueSum[x]];
+                int leaving = src[leavingBase + x];
+                int entering = src[enteringBase + x];
+                redSum[x] += ((entering >>> 16) & 255) - ((leaving >>> 16) & 255);
+                greenSum[x] += ((entering >>> 8) & 255) - ((leaving >>> 8) & 255);
+                blueSum[x] += (entering & 255) - (leaving & 255);
             }
         }
     }

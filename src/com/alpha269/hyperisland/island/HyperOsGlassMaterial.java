@@ -23,10 +23,13 @@ public final class HyperOsGlassMaterial implements AutoCloseable {
     private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final float[] uniforms=new float[51];
     private final Matrix sceneToLocal=new Matrix();
+    private final Matrix colorToLocal=new Matrix();
     private final Shader empty=new RuntimeShader("half4 main(float2 p){return half4(0);}");
     private Bitmap refract,color;
     private BitmapShader refractShader,colorShader;
     private int refractGeneration,colorGeneration;
+    private float lastWidth=Float.NaN,lastHeight=Float.NaN,lastAlpha=Float.NaN;
+    private boolean refractBound,colorBound,normalBound,opacityChildBound;
     private HyperOsGlassNormalCache.Lease normal;
     public HyperOsGlassMaterial(String source,HyperOsGlassNormalCache normalCache){
         if(source==null||normalCache==null)throw new IllegalArgumentException("Missing original glass shader/normal cache");
@@ -45,31 +48,58 @@ public final class HyperOsGlassMaterial implements AutoCloseable {
         float density,float alpha){
         if(canvas==null||!canvas.isHardwareAccelerated()||bounds==null||bounds.isEmpty()
             ||refracted==null||background==null||refracted.isRecycled()||background.isRecycled())return false;
-        float radius=Math.min(bounds.height()/2,30*density);
-        HyperOsGlassNormalCache.Key key=HyperOsGlassNormalCache.key(radius,72,3.8f,Math.min(bounds.width(),bounds.height())/2-radius<=1);
+        float w=bounds.width(),h=bounds.height();
+        float radius=Math.min(h/2,30*density);
+        HyperOsGlassNormalCache.Key key=HyperOsGlassNormalCache.key(radius,72,3.8f,Math.min(w,h)/2-radius<=1);
         if(normal==null||!normal.key.equals(key)){
             HyperOsGlassNormalCache.Lease next=normals.request(radius,72,3.8f,key.circle());
             if(next==null)return false;
-            if(normal!=null)normal.close();normal=next;
+            if(normal!=null)normal.close();normal=next;normalBound=false;
         }
         if(refract!=refracted||refractShader==null||refractGeneration!=refracted.getGenerationId()){
-            refract=refracted;refractGeneration=refracted.getGenerationId();refractShader=new BitmapShader(refract,Shader.TileMode.CLAMP,Shader.TileMode.CLAMP);refractShader.setFilterMode(BitmapShader.FILTER_MODE_LINEAR);
+            refract=refracted;refractGeneration=refracted.getGenerationId();refractShader=new BitmapShader(refract,Shader.TileMode.CLAMP,Shader.TileMode.CLAMP);refractShader.setFilterMode(BitmapShader.FILTER_MODE_LINEAR);refractBound=false;
         }
         if(color!=background||colorShader==null||colorGeneration!=background.getGenerationId()){
-            color=background;colorGeneration=background.getGenerationId();colorShader=new BitmapShader(color,Shader.TileMode.CLAMP,Shader.TileMode.CLAMP);colorShader.setFilterMode(BitmapShader.FILTER_MODE_LINEAR);
+            color=background;colorGeneration=background.getGenerationId();colorShader=new BitmapShader(color,Shader.TileMode.CLAMP,Shader.TileMode.CLAMP);colorShader.setFilterMode(BitmapShader.FILTER_MODE_LINEAR);colorBound=false;
         }
         if(sceneToWindow==null)sceneToLocal.reset();else sceneToLocal.set(sceneToWindow);
         sceneToLocal.postTranslate(-bounds.left,-bounds.top);
-        refractShader.setLocalMatrix(sceneToLocal);colorShader.setLocalMatrix(sceneToLocal);
-        HyperOsNative.nativeGlassUniforms(bounds.width(),bounds.height(),0,1,1,1,false,uniforms);
-        for(int i=0;i<12;i++)glass.setFloatUniform(GROUPS[i],uniforms[i*4],uniforms[i*4+1],uniforms[i*4+2],uniforms[i*4+3]);
-        glass.setFloatUniform("uUseMaskTex",uniforms[48]);glass.setFloatUniform("uLuminanceCurveMode",uniforms[49]);glass.setFloatUniform("uNmlZAAThreshold",uniforms[50]);
-        glass.setInputBuffer("uSdfTex",normal.shader());glass.setInputBuffer("uRefractTex",refractShader);glass.setInputBuffer("uBgColorTex",colorShader);
-        opacity.setInputShader("child",glass);opacity.setFloatUniform("alpha",Math.max(0,Math.min(1,alpha)));paint.setShader(opacity);
-        int saved=canvas.save();canvas.translate(bounds.left,bounds.top);canvas.drawRect(0,0,bounds.width(),bounds.height(),paint);canvas.restoreToCount(saved);
+        refractShader.setLocalMatrix(sceneToLocal);
+        int rw=refracted.getWidth(),rh=refracted.getHeight(),cw=background.getWidth(),ch=background.getHeight();
+        if(rw!=cw||rh!=ch){
+            // Account for a downsampled colorBitmap sharing sceneToWindow scaled to refractBitmap.
+            colorToLocal.setScale((float)rw/Math.max(1,cw),(float)rh/Math.max(1,ch));
+            colorToLocal.postConcat(sceneToLocal);
+            colorShader.setLocalMatrix(colorToLocal);
+        }else{
+            colorShader.setLocalMatrix(sceneToLocal);
+        }
+        if(w!=lastWidth||h!=lastHeight){
+            lastWidth=w;lastHeight=h;
+            HyperOsNative.nativeGlassUniforms(w,h,0,1,1,1,false,uniforms);
+            for(int i=0;i<12;i++)glass.setFloatUniform(GROUPS[i],uniforms[i*4],uniforms[i*4+1],uniforms[i*4+2],uniforms[i*4+3]);
+            glass.setFloatUniform("uUseMaskTex",uniforms[48]);glass.setFloatUniform("uLuminanceCurveMode",uniforms[49]);glass.setFloatUniform("uNmlZAAThreshold",uniforms[50]);
+        }
+        if(!normalBound){glass.setInputBuffer("uSdfTex",normal.shader());normalBound=true;}
+        if(!refractBound){glass.setInputBuffer("uRefractTex",refractShader);refractBound=true;}
+        if(!colorBound){glass.setInputBuffer("uBgColorTex",colorShader);colorBound=true;}
+        float clampedAlpha=Math.max(0,Math.min(1,alpha));
+        if(clampedAlpha>=0.999f){
+            paint.setShader(glass);
+        }else{
+            if(!opacityChildBound){opacity.setInputShader("child",glass);opacityChildBound=true;}
+            if(clampedAlpha!=lastAlpha){opacity.setFloatUniform("alpha",clampedAlpha);lastAlpha=clampedAlpha;}
+            paint.setShader(opacity);
+        }
+        int saved=canvas.save();canvas.translate(bounds.left,bounds.top);canvas.drawRect(0,0,w,h,paint);canvas.restoreToCount(saved);
         return true;
     }
     public String failure(){return normals.failure();}
-    public void clearScene(){refract=null;color=null;refractShader=null;colorShader=null;if(normal!=null){normal.close();normal=null;}}
+    public void clearScene(){
+        refract=null;color=null;refractShader=null;colorShader=null;
+        refractBound=false;colorBound=false;normalBound=false;opacityChildBound=false;
+        lastWidth=Float.NaN;lastHeight=Float.NaN;lastAlpha=Float.NaN;
+        if(normal!=null){normal.close();normal=null;}
+    }
     @Override public void close(){clearScene();normals.close();}
 }

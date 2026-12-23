@@ -30,6 +30,8 @@ public final class HyperOsFlashlightEffect extends FrameLayout implements HyperO
     private RuntimeShader shader;
     private Bitmap iconTexture, glowTexture;
     private long handle, lastTimestampMs;
+    private float lastOffsetX = Float.NaN, lastOffsetY = Float.NaN;
+    private int lastRtl = -1, lastWidth = -1, lastHeight = -1;
     private boolean ownerVisible = true, nativeVisible, displayVisible, lit = true, needsFrames, released;
 
     public HyperOsFlashlightEffect(Context context, AttributeSet attributes) {
@@ -50,7 +52,11 @@ public final class HyperOsFlashlightEffect extends FrameLayout implements HyperO
         offsets[1] = .14f;
         offsets[2] = -50f;
         offsets[3] = 0f;
-        if (shader != null) shader.setFloatUniform("uOffset", offsets[0], offsets[1]);
+        if (shader != null) {
+            shader.setFloatUniform("uOffset", offsets[0], offsets[1]);
+            lastOffsetX = offsets[0];
+            lastOffsetY = offsets[1];
+        }
         applyEffect();
     }
     /** The retained off/strength-zero card paints the source lamp without its beam. */
@@ -89,9 +95,17 @@ public final class HyperOsFlashlightEffect extends FrameLayout implements HyperO
         lastTimestampMs = ts;
         needsFrames = HyperOsNative.nativeFlashlightFrame(handle, ts * 1_000_000L, frameNanos(), packet);
         shader.setFloatUniform("uTime", (ts - constructedElapsed) / 1000f);
-        shader.setFloatUniform("uOffset", offsets[0], offsets[1]);
+        if (offsets[0] != lastOffsetX || offsets[1] != lastOffsetY) {
+            lastOffsetX = offsets[0];
+            lastOffsetY = offsets[1];
+            shader.setFloatUniform("uOffset", lastOffsetX, lastOffsetY);
+        }
         shader.setFloatUniform("uEffectProgress", packet[0]);
-        shader.setIntUniform("uRTL", layer.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? 1 : 0);
+        int rtl = layer.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? 1 : 0;
+        if (rtl != lastRtl) {
+            lastRtl = rtl;
+            shader.setIntUniform("uRTL", rtl);
+        }
         for (int beam = 0; beam < BEAMS.length; beam++) {
             String prefix = BEAMS[beam];
             int index = 1 + beam * 12;
@@ -109,8 +123,14 @@ public final class HyperOsFlashlightEffect extends FrameLayout implements HyperO
     }
 
     private void applyEffect() {
-        if (released || !displayVisible || shader == null || layer.getWidth() <= 0 || layer.getHeight() <= 0) return;
-        shader.setFloatUniform("uResolution", (float)layer.getWidth(), (float)layer.getHeight());
+        if (released || !displayVisible || shader == null) return;
+        int w = layer.getWidth(), h = layer.getHeight();
+        if (w <= 0 || h <= 0) return;
+        if (w != lastWidth || h != lastHeight) {
+            lastWidth = w;
+            lastHeight = h;
+            shader.setFloatUniform("uResolution", (float)w, (float)h);
+        }
         layer.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "uTex"));
         layer.invalidate();
     }
@@ -156,6 +176,11 @@ public final class HyperOsFlashlightEffect extends FrameLayout implements HyperO
         needsFrames = false;
         shader = null;
         iconTexture = glowTexture = null;
+        lastOffsetX = Float.NaN;
+        lastOffsetY = Float.NaN;
+        lastRtl = -1;
+        lastWidth = -1;
+        lastHeight = -1;
     }
 
     @Override protected void onAttachedToWindow() {

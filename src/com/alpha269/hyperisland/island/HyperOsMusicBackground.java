@@ -65,8 +65,9 @@ public final class HyperOsMusicBackground extends ViewGroup {
         if (ensureEngine() && existed && wasPlaying != playing) {
             event(SystemClock.elapsedRealtime(), playing ? 3 : 2, 0);
             layer.invalidate();
+        } else if (playing && !existed) {
+            layer.invalidate();
         }
-        if (playing) layer.invalidate();
         if (artwork == nextArtwork) return;
         artwork = nextArtwork;
         final int token = ++generation;
@@ -189,7 +190,7 @@ public final class HyperOsMusicBackground extends ViewGroup {
                 shader.setFloatUniform("uTime", packet[0]);
                 shader.setFloatUniform("uGradientColor", rgba);
                 canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
-                if (animate && color != 0 && isShown()) postInvalidateOnAnimation();
+                if (animate && color != 0 && isShown() && getWindowVisibility() == View.VISIBLE) postInvalidateOnAnimation();
             } catch (Throwable error) { fail(error); }
         }
     }

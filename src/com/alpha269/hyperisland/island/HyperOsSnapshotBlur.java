@@ -225,7 +225,28 @@ public final class HyperOsSnapshotBlur implements AutoCloseable {
         } catch(RejectedExecutionException ignored) {busy=false;pending=null;}
     }
 
-    private static Bitmap process(Bitmap shot,int radius)throws Exception {
+    private int[] rawBuffer,blurBuffer,smallColorBuffer;
+    private static volatile Method fallbackBlurMethod;
+
+    private static void blurArgb(int[] pixels,int width,int height,int radius)throws Exception {
+        try {HyperOsNative.nativeBlurArgb(pixels,width,height,radius);}
+        catch(Throwable nativeFailure) {
+            Method blur=fallbackBlurMethod;
+            if(blur==null) {
+                Class<?> fallback=Class.forName("com.alpha269.hyperisland.island.SnapshotPixels");
+                blur=fallback.getDeclaredMethod("blur",int[].class,int.class,int.class,int.class);
+                blur.setAccessible(true);
+                fallbackBlurMethod=blur;
+            }
+            blur.invoke(null,pixels,width,height,radius);
+        }
+    }
+
+    private int[] ensureBuffer(int[] current,int length) {
+        return current!=null&&current.length==length?current:new int[length];
+    }
+
+    private Bitmap process(Bitmap shot,int radius)throws Exception {
         if(shot==null)throw new IllegalStateException("No screenshot");
         Bitmap readable=null;
         try {
@@ -234,31 +255,59 @@ public final class HyperOsSnapshotBlur implements AutoCloseable {
             if(readable==null||readable.isRecycled())throw new IllegalStateException("Unreadable screenshot");
             int width=readable.getWidth(),height=readable.getHeight();long count=(long)width*height;
             if(width<1||height<1||count>MAX_PIXELS)throw new IllegalArgumentException("Screenshot dimensions out of range");
-            int[] pixels=new int[(int)count];readable.getPixels(pixels,0,width,0,0,width,height);
-            try {HyperOsNative.nativeBlurArgb(pixels,width,height,radius);}
-            catch(Throwable nativeFailure) {
-                Class<?> fallback=Class.forName("com.alpha269.hyperisland.island.SnapshotPixels");
-                Method blur=fallback.getDeclaredMethod("blur",int[].class,int.class,int.class,int.class);
-                blur.setAccessible(true);blur.invoke(null,pixels,width,height,radius);
-            }
+            int[] pixels=ensureBuffer(rawBuffer,(int)count);
+            rawBuffer=pixels;
+            readable.getPixels(pixels,0,width,0,0,width,height);
+            blurArgb(pixels,width,height,radius);
             return Bitmap.createBitmap(pixels,width,height,Bitmap.Config.ARGB_8888);
         } finally {if(readable!=shot)recycle(readable);recycle(shot);}
     }
-    private static Processed processGlass(Bitmap shot,int classicRadius)throws Exception{
+
+    private Processed processGlass(Bitmap shot,int classicRadius)throws Exception{
         if(shot==null||shot.isRecycled())throw new IllegalStateException("No screenshot");
         Bitmap readable=null,b=null,c=null;
         try{
             readable=shot.getConfig()==Bitmap.Config.HARDWARE?shot.copy(Bitmap.Config.ARGB_8888,false):shot;
-            int w=readable.getWidth(),h=readable.getHeight();if((long)w*h>MAX_PIXELS)throw new IllegalArgumentException("Screenshot dimensions out of range");
-            int[] raw=new int[w*h];readable.getPixels(raw,0,w,0,0,w,h);
-            b=blurCopy(raw,w,h,Math.max(2,Math.round(50/(2f*DOWNSAMPLE))));
-            c=blurCopy(raw,w,h,Math.max(2,Math.round(500/(2f*DOWNSAMPLE))));
+            int w=readable.getWidth(),h=readable.getHeight();long count=(long)w*h;
+            if(w<1||h<1||count>MAX_PIXELS)throw new IllegalArgumentException("Screenshot dimensions out of range");
+            int[] raw=ensureBuffer(rawBuffer,(int)count);rawBuffer=raw;
+            readable.getPixels(raw,0,w,0,0,w,h);
+
+            // Downsample raw 2x2 into smallColorBuffer before blurring the wide color wash.
+            // Previously radius Math.round(500 / (2 * 4)) = 63 was silently clamped to 32 at 1/4 res.
+            int sw=Math.max(1,w/2),sh=Math.max(1,h/2);
+            int[] small=ensureBuffer(smallColorBuffer,sw*sh);smallColorBuffer=small;
+            downsample2x(raw,w,h,small,sw,sh);
+
+            int[] refractPixels=ensureBuffer(blurBuffer,(int)count);blurBuffer=refractPixels;
+            System.arraycopy(raw,0,refractPixels,0,(int)count);
+            blurArgb(refractPixels,w,h,Math.max(2,Math.round(50/(2f*DOWNSAMPLE))));
+            b=Bitmap.createBitmap(refractPixels,w,h,Bitmap.Config.ARGB_8888);
+
+            // Original clamped radius (32) scaled by the extra 2x downsample.
+            int colorRadius=Math.max(2,Math.min(32,Math.round(Math.min(32,Math.round(500/(2f*DOWNSAMPLE)))/2f)));
+            blurArgb(small,sw,sh,colorRadius);
+            c=Bitmap.createBitmap(small,sw,sh,Bitmap.Config.ARGB_8888);
             return new Processed(b,b,c);
         }catch(Throwable failed){recycle(b);recycle(c);throw failed;}
         finally{if(readable!=shot)recycle(readable);recycle(shot);}
     }
-    private static Bitmap blurCopy(int[] raw,int w,int h,int radius)throws Exception{
-        int[] pixels=raw.clone();HyperOsNative.nativeBlurArgb(pixels,w,h,radius);return Bitmap.createBitmap(pixels,w,h,Bitmap.Config.ARGB_8888);
+
+    private static void downsample2x(int[] src,int sw,int sh,int[] dst,int dw,int dh) {
+        for(int y=0;y<dh;y++) {
+            int sy0=Math.min(sh-1,y*2)*sw;
+            int sy1=Math.min(sh-1,y*2+1)*sw;
+            int dRow=y*dw;
+            for(int x=0;x<dw;x++) {
+                int sx0=Math.min(sw-1,x*2);
+                int sx1=Math.min(sw-1,x*2+1);
+                int p00=src[sy0+sx0],p01=src[sy0+sx1],p10=src[sy1+sx0],p11=src[sy1+sx1];
+                int r=(((p00>>>16)&255)+((p01>>>16)&255)+((p10>>>16)&255)+((p11>>>16)&255)+2)>>>2;
+                int g=(((p00>>>8)&255)+((p01>>>8)&255)+((p10>>>8)&255)+((p11>>>8)&255)+2)>>>2;
+                int b=((p00&255)+(p01&255)+(p10&255)+(p11&255)+2)>>>2;
+                dst[dRow+x]=0xff000000|(r<<16)|(g<<8)|b;
+            }
+        }
     }
 
     private void publish(Request request,Processed completed) {

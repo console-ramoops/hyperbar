@@ -78,9 +78,12 @@ public final class HyperOsMusicGlow {
                 throw new IllegalStateException("Failed to create native glow engine handle");
             }
 
-            String textureSource = loadAsset("light_texture.agsl");
-            String bgSource = loadAsset("light_background.agsl");
-            String fgSource = loadAsset("light_foreground.agsl");
+            String[] sources = loadAssets(new String[]{
+                "light_texture.agsl", "light_background.agsl", "light_foreground.agsl"
+            });
+            String textureSource = sources[0];
+            String bgSource = sources[1];
+            String fgSource = sources[2];
 
             textureShader = new RuntimeShader(textureSource);
             bgShader = new RuntimeShader(bgSource);
@@ -128,22 +131,26 @@ public final class HyperOsMusicGlow {
         return available;
     }
 
-    private String loadAsset(String name) throws Exception {
-        String assetPath = "assets/hyperbar/glow/" + name;
+    private String[] loadAssets(String[] names) throws Exception {
+        String[] results = new String[names.length];
         if (explicitApkPath != null) {
             File apkFile = new File(explicitApkPath);
             if (!apkFile.isFile()) {
                 throw new java.io.FileNotFoundException("Explicit APK file does not exist: " + explicitApkPath);
             }
             try (ZipFile zip = new ZipFile(apkFile)) {
-                ZipEntry entry = zip.getEntry(assetPath);
-                if (entry != null) {
+                for (int i = 0; i < names.length; i++) {
+                    String assetPath = "assets/hyperbar/glow/" + names[i];
+                    ZipEntry entry = zip.getEntry(assetPath);
+                    if (entry == null) {
+                        throw new java.io.FileNotFoundException("Missing asset entry " + assetPath + " in explicit APK " + explicitApkPath);
+                    }
                     try (InputStream in = zip.getInputStream(entry)) {
-                        return readFully(in);
+                        results[i] = readFully(in);
                     }
                 }
             }
-            throw new java.io.FileNotFoundException("Missing asset entry " + assetPath + " in explicit APK " + explicitApkPath);
+            return results;
         }
 
         try {
@@ -152,12 +159,15 @@ public final class HyperOsMusicGlow {
                 File apkFile = new File(info.sourceDir);
                 if (apkFile.isFile()) {
                     try (ZipFile zip = new ZipFile(apkFile)) {
-                        ZipEntry entry = zip.getEntry(assetPath);
-                        if (entry != null) {
+                        boolean complete = true;
+                        for (int i = 0; i < names.length; i++) {
+                            ZipEntry entry = zip.getEntry("assets/hyperbar/glow/" + names[i]);
+                            if (entry == null) { complete = false; break; }
                             try (InputStream in = zip.getInputStream(entry)) {
-                                return readFully(in);
+                                results[i] = readFully(in);
                             }
                         }
+                        if (complete) return results;
                     }
                 }
             }
@@ -165,12 +175,15 @@ public final class HyperOsMusicGlow {
 
         try {
             Context moduleContext = context.createPackageContext("com.alpha269.hyperisland", 0);
-            try (InputStream in = moduleContext.getAssets().open("hyperbar/glow/" + name)) {
-                return readFully(in);
+            for (int i = 0; i < names.length; i++) {
+                try (InputStream in = moduleContext.getAssets().open("hyperbar/glow/" + names[i])) {
+                    results[i] = readFully(in);
+                }
             }
+            return results;
         } catch (Throwable ignored) {}
 
-        throw new java.io.FileNotFoundException("Unable to load asset " + name + " from com.alpha269.hyperisland");
+        throw new java.io.FileNotFoundException("Unable to load glow assets from com.alpha269.hyperisland");
     }
 
     private static String readFully(InputStream in) throws Exception {
@@ -262,9 +275,6 @@ public final class HyperOsMusicGlow {
         textureShader.setFloatUniform("uPower", packet[1]);
         textureShader.setFloatUniform("uLightness", packet[2]);
         textureShader.setFloatUniform("uTime", packet[0]);
-
-        fgShader.setInputShader("uTex1", textureShader);
-        bgShader.setInputShader("uTex1", textureShader);
 
         return running;
     }
