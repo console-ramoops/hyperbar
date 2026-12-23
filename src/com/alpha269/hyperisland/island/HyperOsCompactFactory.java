@@ -393,6 +393,16 @@ public final class HyperOsCompactFactory {
                     smallPic=new JSONObject().put("type",2).put("pic","charger_icon_lottie").put("autoplay",false);
                 }
             }else if(item.torch){leftPic=new JSONObject().put("type",3).put("pic","flash_light_icon");smallPic=leftPic;}
+            else if(item.claude){
+                String label=item.trailingText!=null&&item.trailingText.length()>0?item.trailingText.toString():item.claudeState!=null&&!item.claudeState.isEmpty()?item.claudeState:"Working";
+                JSONObject text=new JSONObject().put("title",label).put("showHighlightColor",true);
+                result.put("highlightColor",String.format(Locale.ROOT,"#%08X",item.accent));
+                if(item.progress>=0){
+                    big.put("progressTextInfo",new JSONObject().put("textInfo",text).put("progressInfo",new JSONObject().put("progress",Math.round(item.progress*100)).put("colorReach",String.format(Locale.ROOT,"#%08X",item.accent))));
+                }else{
+                    big.put("textInfo",text);
+                }
+            }
             else if(item.trailing==IslandItem.Trailing.CHRONOMETER)big.put("sameWidthDigitInfo",new JSONObject().put("timerInfo",itemTimer(item,now)));
             else {JSONObject text=new JSONObject().put("title",item.trailingText==null?item.title:item.trailingText);if(item.subtitle!=null)text.put("content",item.subtitle);
                 if(item.progress>=0)big.put("progressTextInfo",new JSONObject().put("textInfo",text).put("progressInfo",new JSONObject().put("progress",Math.round(item.progress*100)).put("colorReach",String.format(Locale.ROOT,"#%08X",item.accent))));else big.put("textInfo",text);}
@@ -454,6 +464,10 @@ public final class HyperOsCompactFactory {
             return i.key+':'+(p==null?0:p.version)+":rec:"+i.recorder+':'+i.recorderSaved+':'+(i.pausedMs>=0)
                 +':'+(i.pausedMs>=0?i.pausedMs/1000L:0L)+':'+i.hasChronometer()
                 +':'+(i.hasChronometer()&&!i.recorderSaved?"":String.valueOf(i.title));
+        }
+        if(i.claude){
+            return i.key+':'+(p==null?0:p.version)+":ai:"+i.assistantStyle+':'+i.claudeState+':'+Math.round(i.progress*100f)
+                +':'+String.valueOf(i.trailingText)+':'+drawableIdentity(i.icon);
         }
         return i.key+':'+(p==null?0:p.version)+':'+i.kind+':'+i.incomingCall+':'+i.playing+':'+i.pausedMs+':'+i.chronoBase+':'+i.clockStyle+':'+String.valueOf(i.clockText)+':'+i.recorderSaved+':'+i.recorder+':'+i.torch+':'+i.ringPercent+':'+i.progress+':'+String.valueOf(i.title)+':'+String.valueOf(i.subtitle)+':'+String.valueOf(i.trailingText)+':'+bitmapIdentity(i.art)+':'+drawableIdentity(i.icon);
     }

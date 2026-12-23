@@ -284,6 +284,17 @@ public final class HyperOsCardFactory {
             hash = hash * 31 + (metric.label == null ? 0 : metric.label.toString().hashCode());
             hash = hash * 31 + (metric.fixed == null ? 0 : metric.fixed.toString().hashCode());
         }
+        if (item.claude) {
+            hash = hash * 31 + 1;
+            hash = hash * 31 + item.assistantStyle;
+            hash = hash * 31 + (item.claudeState == null ? 0 : item.claudeState.hashCode());
+            hash = hash * 31 + item.claudeTasks;
+            hash = hash * 31 + Math.round(item.progress * 100f);
+            if (item.claudeStages != null) {
+                hash = hash * 31 + item.claudeStages.length;
+                for (String stage : item.claudeStages) hash = hash * 31 + (stage == null ? 0 : stage.hashCode());
+            }
+        }
         return hash * 31 + (item.progress >= 0 ? 1 : 0);
     }
     private static final class Template {
@@ -592,8 +603,11 @@ public final class HyperOsCardFactory {
             }
             result.put(textButtons ? "textButton" : "actions", actions);
         }
-        if (item.progress >= 0) result.put("progressInfo", new JSONObject().put("progress", Math.round(item.progress * 100))
-                .put("colorProgress", "#3482FF").put("colorProgressDark", "#4788FF"));
+        if (item.progress >= 0) {
+            String hex = item.claude ? String.format(Locale.ROOT, "#%06X", item.accent & 0x00ffffff) : "#4788FF";
+            result.put("progressInfo", new JSONObject().put("progress", Math.round(item.progress * 100))
+                .put("colorProgress", item.claude ? hex : "#3482FF").put("colorProgressDark", hex));
+        }
         if (item.torch) {
             JSONObject text = result.optJSONObject("iconTextInfo");
             if (text != null) text.put("title", "Flashlight").put("content", item.torchOn ? "Flashlight is on" : "Flashlight is off")
@@ -637,6 +651,7 @@ public final class HyperOsCardFactory {
         else if (root.optJSONObject("hintInfo") != null) module(card, d, "hintInfo", root.optJSONObject("hintInfo"));
         else d.setVisibility(View.GONE);
         if (!card.template.registered && card.item.metrics != null && !card.item.metrics.isEmpty()) metricRows(card, d);
+        if (!card.template.registered && card.item.claude && card.item.claudeStages != null && card.item.claudeStages.length > 0) aiChecklistRows(card, d);
         card.add(body);
     }
 
@@ -828,6 +843,86 @@ public final class HyperOsCardFactory {
                     text(card.resources, row, "focus_small_title", value == null ? "—" : value, WHITE);
                 }
             });
+        }
+    }
+    private static void aiChecklistRows(final Card card, FrameLayout area) {
+        String[] stages = card.item.claudeStages;
+        if (stages == null || stages.length == 0) return;
+        float density = card.context.getResources().getDisplayMetrics().density;
+        LinearLayout stack = new LinearLayout(card.context);
+        stack.setOrientation(LinearLayout.VERTICAL);
+        List<View> existing = new ArrayList<View>();
+        for (int i = 0; i < area.getChildCount(); i++) existing.add(area.getChildAt(i));
+        area.removeAllViews();
+        area.addView(stack, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        area.setVisibility(View.VISIBLE);
+        for (View child : existing) stack.addView(child);
+        int topPad = existing.isEmpty() ? Math.round(2f * density) : Math.round(8f * density);
+        int rowGap = Math.round(4f * density);
+        int dotGap = Math.round(8f * density);
+        int limit = Math.min(6, stages.length);
+        for (int i = 0; i < limit; i++) {
+            String raw = stages[i];
+            int status = HyperOsAiAdapter.stageStatus(raw);
+            String label = HyperOsAiAdapter.cleanStageLabel(raw);
+            if (label.isEmpty()) continue;
+
+            LinearLayout row = new LinearLayout(card.context);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowParams.topMargin = i == 0 ? topPad : rowGap;
+
+            TextView badge = new TextView(card.context);
+            badge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+            badge.setIncludeFontPadding(false);
+            badge.setGravity(Gravity.CENTER);
+            String glyph;
+            int badgeColor;
+            int labelColor;
+            if (status == 2) {
+                glyph = "✓";
+                badgeColor = 0xff34c759;
+                labelColor = 0x99ffffff;
+            } else if (status == 1) {
+                glyph = "●";
+                badgeColor = card.item.accent;
+                labelColor = WHITE;
+            } else if (status == 3) {
+                glyph = "✕";
+                badgeColor = 0xffff453a;
+                labelColor = 0xffff8a80;
+            } else if (status == 4) {
+                glyph = "–";
+                badgeColor = 0x66ffffff;
+                labelColor = 0x66ffffff;
+            } else {
+                glyph = "○";
+                badgeColor = 0x66ffffff;
+                labelColor = BODY;
+            }
+            badge.setText(glyph);
+            badge.setTextColor(badgeColor);
+            LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(
+                Math.round(14f * density), ViewGroup.LayoutParams.WRAP_CONTENT);
+            badgeParams.setMarginEnd(dotGap);
+            row.addView(badge, badgeParams);
+
+            TextView text = new TextView(card.context);
+            text.setText(label);
+            text.setTextColor(labelColor);
+            text.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+            text.setMaxLines(1);
+            text.setEllipsize(TextUtils.TruncateAt.END);
+            text.setIncludeFontPadding(false);
+            if (status == 2) {
+                text.setPaintFlags(text.getPaintFlags() | Paint.STRIKE_THRU_TEXT_FLAG);
+            }
+            row.addView(text, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            stack.addView(row, rowParams);
         }
     }
     private static CharSequence metricText(IslandItem.Metric metric, long now) {

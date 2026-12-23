@@ -568,6 +568,8 @@ public final class HyperIslandController implements IslandHost, AutoCloseable {
         }
         if(fg==null&&pipPackages.isEmpty())return false;
         if(item.isMedia)return fg!=null&&(fg.equals(pkg)||fg.equals(creator));
+        if(fg!=null&&item.assistantStyle==HyperOsAiAdapter.STYLE_GEMINI
+            &&HyperOsAiAdapter.isGeminiAliasPackage(fg))return true;
         if(fg!=null&&(fg.equals(pkg)||fg.equals(creator)))return true;
         return !pipPackages.isEmpty()&&((pkg!=null&&pipPackages.contains(pkg))||(creator!=null&&pipPackages.contains(creator)));
     }
@@ -1082,7 +1084,8 @@ public final class HyperIslandController implements IslandHost, AutoCloseable {
         boolean media=extras.containsKey(Notification.EXTRA_MEDIA_SESSION);
         boolean sourceAlarm=HyperOsActionSemantics.CLOCK.equals(pkg)&&Notification.CATEGORY_ALARM.equals(n.category)
             &&(HyperOsAlarmData.exactTime(extras,1)>0||HyperOsAlarmData.exactTime(extras,2)>0);
-        if(data==null&&!focused&&!promoted&&style<1&&!sourceAlarm&&!((n.flags&Notification.FLAG_ONGOING_EVENT)!=0&&(recording||call||navigation||timer||media)))return null;
+        boolean aiLive=!call&&!navigation&&!recording&&!timer&&!media&&HyperOsAiAdapter.isCandidate(sbn,n,extras);
+        if(data==null&&!focused&&!promoted&&style<1&&!sourceAlarm&&!aiLive&&!((n.flags&Notification.FLAG_ONGOING_EVENT)!=0&&(recording||call||navigation||timer||media)))return null;
         if((n.flags&Notification.FLAG_GROUP_SUMMARY)!=0&&!sourceAlarm)return null;
         IslandItem item=new IslandItem("hyperos:notification:"+sbn.getKey());item.packageName=pkg;item.userId=sbn.getUserId();
         item.kind=call?IslandItem.Kind.CALL:navigation?IslandItem.Kind.NAVIGATION:recording?IslandItem.Kind.RECORDING:timer?IslandItem.Kind.TIMER:media?IslandItem.Kind.MEDIA:IslandItem.Kind.LIVE;
@@ -1153,6 +1156,7 @@ public final class HyperIslandController implements IslandHost, AutoCloseable {
             }
             configureActiveCallActions(context,n,item);
         }
+        if(aiLive)HyperOsAiAdapter.apply(sbn,n,extras,item);
         HyperOsClockNotificationAdapter.sourceControls(n,item);
         HyperOsClockNotificationAdapter.orderActions(item);
         return item;
