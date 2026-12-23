@@ -93,6 +93,15 @@ public final class HyperIslandView extends FrameLayout implements Choreographer.
     private boolean launchPrepared, launchStarted, launchCard;
     private int launchSurface;
     private float launchWidth,launchHeight,launchStartHeight,launchAlpha=1,launchCorner;
+    private int lastOutL=Integer.MIN_VALUE,lastOutT=Integer.MIN_VALUE,lastOutR=Integer.MIN_VALUE,lastOutB=Integer.MIN_VALUE;
+    private float lastOutRadius=Float.NaN;
+    private int lastCardL=Integer.MIN_VALUE,lastCardT=Integer.MIN_VALUE,lastCardR=Integer.MIN_VALUE,lastCardB=Integer.MIN_VALUE;
+    private long lastCardSeq=-1L,lastCardVersion=-1L;
+    private IslandItem lastCardItem;
+    private boolean cardLayerHardware,perfHintDisabled;
+    private android.os.PerformanceHintManager.Session perfSession;
+    private long perfTargetNanos;
+    private final RectF restoreTouchRect=new RectF();
 
     public HyperIslandView(Context context, IslandHost host) {
         super(context);
@@ -538,18 +547,19 @@ public final class HyperIslandView extends FrameLayout implements Choreographer.
     }
     private void rebuildCard() {
         cancelCallCommit();
-        if(card!=null){contentLayer.removeView(card.view);card.release();card=null;}
+        if(card!=null){setCardHardwareLayer(false);contentLayer.removeView(card.view);card.release();card=null;resetCardCache();}
         if(!prepared || contentLayer==null || expandedItem==null)return;
         card=HyperOsCardFactory.create(getContext(),controller,expandedItem,expandedWidth);
         if(card.failure!=null){
             HyperOsIncomingCalls.reportHidden();
             if(injectedEffects){failure=card.failure;return;}
             android.util.Log.e("HyperIsland","Card build failed; falling back to compact pill: "+card.failure);
-            card.release();card=null;expanded=false;expandedItem=null;closing=false;
+            card.release();card=null;resetCardCache();expanded=false;expandedItem=null;closing=false;
             controller.onExpandedChanged(false);
             return;
         }
         failure=null;
+        lastCardItem=expandedItem;lastCardSeq=expandedItem.seq;lastCardVersion=expandedItem.contentVersion;
         card.view.setOnClickListener(view -> open(expandedItem));
         contentLayer.addView(card.view,new FrameLayout.LayoutParams(expandedWidth,card.height()));
     }
@@ -683,6 +693,7 @@ public final class HyperIslandView extends FrameLayout implements Choreographer.
             musicGlow.onMediaEnter(expandedItem.key);
         }
         try {
+            long frameWorkStart=System.nanoTime();
             long delta=lastFrame==0?0:Math.max(0,timeNanos-lastFrame);lastFrame=timeNanos;
             long predicted=getDisplay()==null?0:Math.round(1_000_000_000d/getDisplay().getRefreshRate());
             activeMask=HyperOsNative.nativeAnimatorFrame(animator,delta,predicted,1,state);
@@ -698,27 +709,84 @@ public final class HyperIslandView extends FrameLayout implements Choreographer.
                     if(!expanded&&!closing&&!capsulePreviewActive&&(prevW!=geometry[4]||prevX!=geometry[5]))transition(4);
                 }
             }
-            if(card!=null){int previousHeight=card.height();card.update(expandedItem,SystemClock.elapsedRealtime());
-                if(previousHeight!=card.height()){layoutGeometry();if(expanded)transition(1);}}
+            if(card!=null){
+                boolean itemChanged=expandedItem!=lastCardItem
+                    ||(expandedItem!=null&&(expandedItem.seq!=lastCardSeq||expandedItem.contentVersion!=lastCardVersion));
+                if(itemChanged||card.needsFrames()){
+                    int previousHeight=card.height();
+                    card.update(expandedItem,SystemClock.elapsedRealtime());
+                    lastCardItem=expandedItem;
+                    lastCardSeq=expandedItem==null?-1L:expandedItem.seq;
+                    lastCardVersion=expandedItem==null?-1L:expandedItem.contentVersion;
+                    if(previousHeight!=card.height()){layoutGeometry();if(expanded)transition(1);}
+                }
+            }
             applyState();
             if(visibleAlpha()<=.001f && musicGlow!=null){musicGlow.clear();}
             invalidate();controller.onIslandFrame();
             if(closing && activeMask==0) {
-                closing=false;if(card!=null){contentLayer.removeView(card.view);card.release();card=null;}
+                closing=false;if(card!=null){setCardHardwareLayer(false);contentLayer.removeView(card.view);card.release();card=null;resetCardCache();}
                 if(snapshot!=null)snapshot.setActive(false);layoutGeometry();
             }
-            if(snapshot!=null)snapshot.setAnimating(activeMask!=0||smallActiveMask!=0||launchStarted);
+            boolean animating=activeMask!=0||smallActiveMask!=0||tertiaryActiveMask!=0||launchStarted;
+            setCardHardwareLayer(card!=null&&activeMask!=0);
+            if(snapshot!=null)snapshot.setAnimating(animating);
+            if(animating)reportPerfHint(predicted,System.nanoTime()-frameWorkStart);
             if(activeMask!=0 || smallActiveMask!=0 || tertiaryActiveMask!=0 || absorbStartNanos!=0L || commitPending || card!=null && card.needsFrames() || mainCompact!=null&&mainCompact.needsFrames()
                 || secondaryCompact!=null&&secondaryCompact.needsFrames() || tertiaryCompact!=null&&tertiaryCompact.needsFrames() || extraSurfacesNeedFrames() || (visibleAlpha()>.001f && musicGlow!=null && musicGlow.isRunning()))requestFrame();
             else lastFrame=0;
         }catch(Throwable error){fail(error);}
     }
 
+    private void resetCardCache(){
+        lastCardL=Integer.MIN_VALUE;lastCardT=Integer.MIN_VALUE;lastCardR=Integer.MIN_VALUE;lastCardB=Integer.MIN_VALUE;
+        lastCardItem=null;lastCardSeq=-1L;lastCardVersion=-1L;
+    }
+    private void setCardHardwareLayer(boolean hardware){
+        if(card==null){cardLayerHardware=false;return;}
+        if(cardLayerHardware==hardware)return;
+        cardLayerHardware=hardware;
+        card.view.setLayerType(hardware?View.LAYER_TYPE_HARDWARE:View.LAYER_TYPE_NONE,null);
+    }
+    private void reportPerfHint(long targetNanos,long actualWorkNanos){
+        if(perfHintDisabled||targetNanos<=0)return;
+        try{
+            if(perfSession==null){
+                android.os.PerformanceHintManager manager=getContext().getSystemService(android.os.PerformanceHintManager.class);
+                if(manager==null){perfHintDisabled=true;return;}
+                perfSession=manager.createHintSession(new int[]{android.os.Process.myTid()},targetNanos);
+                if(perfSession==null){perfHintDisabled=true;return;}
+                perfTargetNanos=targetNanos;
+            }else if(perfTargetNanos!=targetNanos){
+                perfSession.updateTargetWorkDuration(targetNanos);
+                perfTargetNanos=targetNanos;
+            }
+            long reported=Math.max(100_000L,Math.min(targetNanos*2,actualWorkNanos));
+            perfSession.reportActualWorkDuration(reported);
+        }catch(Throwable unsupported){
+            perfHintDisabled=true;
+            closePerfSession();
+        }
+    }
+    private void closePerfSession(){
+        if(perfSession!=null){
+            try{perfSession.close();}catch(Throwable ignored){}
+            perfSession=null;
+        }
+        perfTargetNanos=0;
+    }
+
     private void applyState() {
         if(contentLayer==null)return;
         contentLayer.setVisibility(visibleAlpha()>.001f?View.VISIBLE:View.INVISIBLE);
         contentLayer.setTranslationX((float)state[1]);contentLayer.setTranslationY((float)state[2]);
-        contentLayer.setAlpha(visibleAlpha());contentLayer.invalidateOutline();
+        contentLayer.setAlpha(visibleAlpha());
+        int ol=Math.round((float)state[4]),ot=Math.round((float)state[6]),or=Math.round((float)state[5]),ob=Math.round((float)state[7]);
+        float rad=radius();
+        if(absorbStartNanos!=0L||ol!=lastOutL||ot!=lastOutT||or!=lastOutR||ob!=lastOutB||Math.abs(rad-lastOutRadius)>=0.5f){
+            lastOutL=ol;lastOutT=ot;lastOutR=or;lastOutB=ob;lastOutRadius=rad;
+            contentLayer.invalidateOutline();
+        }
         float abWave=absorbWave();
         compact.setScaleX((float)state[10]*(1f+0.11f*abWave));compact.setScaleY((float)state[10]*(1f+0.09f*abWave));compact.setAlpha((float)state[9]);
         compact.setTranslationY((float)state[13]);
@@ -728,7 +796,12 @@ public final class HyperIslandView extends FrameLayout implements Choreographer.
         if(mainCompact!=null)mainCompact.setAreaTranslation((float)state[15],(float)state[16]);
         blur(compact,state[14]);
         if(card!=null) {
-            int margin=(int)geometry[10];card.view.layout(margin,islandY,margin+expandedWidth,islandY+card.height());
+            int margin=(int)geometry[10];
+            int cl=margin,ct=islandY,cr=margin+expandedWidth,cb=islandY+card.height();
+            if(cl!=lastCardL||ct!=lastCardT||cr!=lastCardR||cb!=lastCardB){
+                lastCardL=cl;lastCardT=ct;lastCardR=cr;lastCardB=cb;
+                card.view.layout(cl,ct,cr,cb);
+            }
             card.view.setScaleX((float)state[23]);card.view.setScaleY((float)state[24]);
             card.view.setAlpha((float)state[22]);card.view.setTranslationX((float)state[26]);
             card.view.setTranslationY((float)state[25]);blur(card.view,state[27]);
@@ -746,7 +819,7 @@ public final class HyperIslandView extends FrameLayout implements Choreographer.
             float mix=glassMix();float alpha=visibleAlpha();
             if(blurEnabled&&!glassActive&&!launchStarted&&!launchPrepared&&mix>.001f&&alpha>.001f){
                 currentBounds(outline);
-                blurLayer.place(outline,radius(),mix*alpha,HyperOsBlurLayer.LOW_BLUR_RADIUS);
+                blurLayer.place(outline,rad,mix*alpha,HyperOsBlurLayer.LOW_BLUR_RADIUS);
             }else{
                 blurLayer.hide();
             }
@@ -890,8 +963,8 @@ public final class HyperIslandView extends FrameLayout implements Choreographer.
         if(action==MotionEvent.ACTION_DOWN){
             cancelTouch();tapSurface=0;tapKey=null;
             if(!canReceiveTouch())return;
-            RectF restore=new RectF();restoreBounds(restore);
-            boolean restoreTouch=primary==null&&controller.hasMinimized()&&restore.contains(event.getX(),event.getY());
+            restoreBounds(restoreTouchRect);
+            boolean restoreTouch=primary==null&&controller.hasMinimized()&&restoreTouchRect.contains(event.getX(),event.getY());
             if(!restoreTouch&&(visibleAlpha()<=.3f||primary==null))return;
             touchActive=true;touchMoved=false;touchInSeek=false;releasedGesture=false;touchDirection=0;
             touchAllowed=activeMask==0&&smallActiveMask==0&&!capsuleOwnersAnimating();touchPointer=event.getPointerId(0);touchX=event.getX();touchY=event.getY();
@@ -904,7 +977,10 @@ public final class HyperIslandView extends FrameLayout implements Choreographer.
             }
             else if(secondary!=null&&hitBox(smallBounds,px(4),touchX,touchY))touchSurface=2;
             else{currentBounds(outline);touchSurface=outline.contains(touchX,touchY)?1:0;}
-            if(!expanded&&(touchSurface==1||touchSurface==2)&&snapshot!=null)snapshot.prewarm();
+            if(!expanded&&(touchSurface==1||touchSurface==2)){
+                if(snapshot!=null)snapshot.prewarm();
+                if(blurLayer!=null&&blurEnabled)blurLayer.prewarm();
+            }
             IslandItem item=touchSurface==1?primary:touchSurface==2?secondary:touchSurface==3?expandedItem:touchSurface==5?tertiary:null;
             touchKey=item==null?null:item.key;
             boolean mediaControl=touchSurface==3&&expandedItem!=null&&card!=null
@@ -1313,10 +1389,11 @@ public final class HyperIslandView extends FrameLayout implements Choreographer.
         cancelTouch();destroySmallAnimator();destroyTertiaryAnimator();clearExtraSurfaces();
         cancelCallCommit();
         if(blurLayer!=null)blurLayer.hide();
+        closePerfSession();
         HyperOsIncomingCalls.reportHidden();frames.removeFrameCallback(this);pendingFrame=false;
         if(snapshot!=null){snapshot.close();snapshot=null;}if(material!=null){material.close();material=null;}
         if(musicGlow!=null){musicGlow.release();musicGlow=null;}
-        if(card!=null){card.release();card=null;}if(animator!=0){HyperOsNative.nativeDestroyAnimator(animator);animator=0;}
+        if(card!=null){setCardHardwareLayer(false);card.release();card=null;}resetCardCache();if(animator!=0){HyperOsNative.nativeDestroyAnimator(animator);animator=0;}
         for(HyperOsCompactFactory.Compact owner:compactOwners.values())owner.release();compactOwners.clear();mainCompact=null;secondaryCompact=null;secondaryKey=null;tertiaryCompact=null;tertiaryKey=null;
         launchBody.discardDisplayList();launchFrame.discardDisplayList();launchPrepared=false;launchStarted=false;launchCard=false;launchSurface=0;absorbStartNanos=0L;
         if(contentLayer!=null&&remote!=null)remote.removeView(contentLayer);

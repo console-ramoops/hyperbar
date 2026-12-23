@@ -227,12 +227,15 @@ public final class HyperOsCardFactory {
                     View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
             container.layout(0, 0, width, container.getMeasuredHeight());
             // RelativeLayout first measures wrap-content descendants with a
-            // provisional bound. Propagate their actual text minima through
-            // wrap-content groups, then let Android perform the final layout.
-            for (int i = 0; i < container.getChildCount(); i++) prepareTextMetrics(container.getChildAt(i));
-            container.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-            container.layout(0, 0, width, container.getMeasuredHeight());
+            // provisional bound. Only re-measure/re-layout when actual text
+            // minima actually increased after the first pass.
+            boolean raised = false;
+            for (int i = 0; i < container.getChildCount(); i++) raised |= prepareTextMetrics(container.getChildAt(i));
+            if (raised) {
+                container.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                container.layout(0, 0, width, container.getMeasuredHeight());
+            }
         }
     }
 
@@ -254,8 +257,9 @@ public final class HyperOsCardFactory {
         }
         boolean animCard = item.recorder || item.kind == IslandItem.Kind.RECORDING || item.kind == IslandItem.Kind.TIMER;
         if (!animCard) {
-            for (CharSequence text : new CharSequence[]{item.title, item.subtitle, item.overline})
-                hash = hash * 31 + (text == null ? 0 : text.toString().hashCode());
+            hash = hash * 31 + (item.title == null ? 0 : item.title.toString().hashCode());
+            hash = hash * 31 + (item.subtitle == null ? 0 : item.subtitle.toString().hashCode());
+            hash = hash * 31 + (item.overline == null ? 0 : item.overline.toString().hashCode());
             hash = hash * 31 + System.identityHashCode(item.cardImage);
             hash = hash * 31 + System.identityHashCode(item.cardIcon);
             hash = hash * 31 + System.identityHashCode(item.art);
@@ -380,8 +384,9 @@ public final class HyperOsCardFactory {
     }
 
     /** Measure the face in the Paint; One UI can report a different default face on TextView. */
-    private static void prepareTextMetrics(View view) {
-        if (view.getVisibility() == View.GONE) return;
+    private static boolean prepareTextMetrics(View view) {
+        if (view.getVisibility() == View.GONE) return false;
+        boolean changed = false;
         if (view instanceof TextView) {
             TextView text = (TextView)view;
             ViewGroup.LayoutParams parameters = text.getLayoutParams();
@@ -390,12 +395,12 @@ public final class HyperOsCardFactory {
                 int line = text.getIncludeFontPadding() ? metrics.bottom - metrics.top : metrics.descent - metrics.ascent;
                 int actual = text.getLayout() == null ? line : Math.max(line, text.getLayout().getHeight());
                 int minimum = Math.max(0, actual) + text.getCompoundPaddingTop() + text.getCompoundPaddingBottom();
-                if (text.getMinHeight() < minimum) text.setMinHeight(minimum);
+                if (text.getMinHeight() < minimum) { text.setMinHeight(minimum); changed = true; }
             }
         }
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup)view;
-            for (int i = 0; i < group.getChildCount(); i++) prepareTextMetrics(group.getChildAt(i));
+            for (int i = 0; i < group.getChildCount(); i++) changed |= prepareTextMetrics(group.getChildAt(i));
             ViewGroup.LayoutParams parameters = view.getLayoutParams();
             if (parameters != null && parameters.height == ViewGroup.LayoutParams.WRAP_CONTENT
                     && (group instanceof LinearLayout || group instanceof FrameLayout || group instanceof android.widget.RelativeLayout)) {
@@ -417,9 +422,10 @@ public final class HyperOsCardFactory {
                     else content = Math.max(content, Math.max(top, child.getTop() - group.getPaddingTop()) + height + bottom);
                 }
                 int minimum = group.getPaddingTop() + content + group.getPaddingBottom();
-                if (group.getMinimumHeight() < minimum) group.setMinimumHeight(minimum);
+                if (group.getMinimumHeight() < minimum) { group.setMinimumHeight(minimum); changed = true; }
             }
         }
+        return changed;
     }
 
     private static void buildCall(final Card card) throws Exception {

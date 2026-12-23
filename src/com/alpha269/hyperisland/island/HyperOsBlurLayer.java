@@ -174,6 +174,14 @@ public final class HyperOsBlurLayer extends FrameLayout {
         slot.update(bounds, corner, Math.min(1f, alpha), radius > 0 ? radius : LOW_BLUR_RADIUS);
     }
 
+    /** Kick off 1/4-res capture on ACTION_DOWN when live cross-window blur is unavailable. */
+    public void prewarm() {
+        if (!enabled || crossWindowBlur || busy) return;
+        long now = SystemClock.uptimeMillis();
+        if (capturedBitmap != null && !capturedBitmap.isRecycled() && now - lastAttemptUptime < 1200L) return;
+        requestCapture(true);
+    }
+
     public void hide() {
         if (!active && getVisibility() == GONE) return;
         active = false;
@@ -432,29 +440,42 @@ public final class HyperOsBlurLayer extends FrameLayout {
                 park();
                 return;
             }
-            setLeftTopRightBottom(left, top, right, bottom);
-            setAlpha(Math.max(PARKED_ALPHA, alpha));
+            boolean boundsChanged = left != getLeft() || top != getTop() || right != getRight() || bottom != getBottom();
+            if (boundsChanged) {
+                setLeftTopRightBottom(left, top, right, bottom);
+            }
+            float nextAlpha = Math.max(PARKED_ALPHA, alpha);
+            boolean alphaChanged = Math.abs(nextAlpha - getAlpha()) > 0.004f;
+            if (alphaChanged) setAlpha(nextAlpha);
+            boolean visualChanged = boundsChanged || alphaChanged;
             if (crossWindowBlur) {
                 applySemBlur(c, blurRadius);
             } else {
-                corner = Math.max(0f, c);
+                float nextCorner = Math.max(0f, c);
+                if (Math.abs(nextCorner - corner) >= 0.5f) {
+                    corner = nextCorner;
+                    visualChanged = true;
+                }
             }
             if (getVisibility() != VISIBLE) {
                 setVisibility(VISIBLE);
+                visualChanged = true;
             }
-            invalidate();
+            if (!crossWindowBlur && visualChanged) invalidate();
         }
 
         void park() {
-            setLeftTopRightBottom(0, 0, 2, 2);
-            setAlpha(PARKED_ALPHA);
+            if (getLeft() != 0 || getTop() != 0 || getRight() != 2 || getBottom() != 2) {
+                setLeftTopRightBottom(0, 0, 2, 2);
+            }
+            if (Math.abs(getAlpha() - PARKED_ALPHA) > 0.001f) setAlpha(PARKED_ALPHA);
             if (crossWindowBlur && isSemBlurSupported()) {
                 applySemBlur(1f, LOW_BLUR_RADIUS);
             }
             if (getVisibility() != VISIBLE) {
                 setVisibility(VISIBLE);
             }
-            invalidate();
+            if (!crossWindowBlur) invalidate();
         }
 
         void clear() {
@@ -494,7 +515,7 @@ public final class HyperOsBlurLayer extends FrameLayout {
 
         private void applySemBlur(float c, int radius) {
             boolean sameRadius = blurSet && appliedRadius == radius;
-            if (sameRadius && Math.abs(c - corner) < 1.0f) return;
+            if (sameRadius && Math.abs(c - corner) < 4.0f) return;
             if (sameRadius && updateDrawableCorner(c)) {
                 corner = c;
                 return;
