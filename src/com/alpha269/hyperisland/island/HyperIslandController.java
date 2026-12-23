@@ -145,6 +145,19 @@ public final class HyperIslandController implements IslandHost, AutoCloseable {
     private final Runnable clearOptimisticForeground=()->{optimisticForegroundPackage=null;optimisticForegroundUntil=0L;requestRefresh();};
     private final MediaSessionManager.OnActiveSessionsChangedListener sessionListener=this::updateSessions;
     private final ContentObserver settingsObserver=new ContentObserver(main){@Override public void onChange(boolean selfChange){readSettings();}};
+    public static final String ACTION_AI_STATE="com.alpha269.hyperisland.action.AI_STATE";
+    private static final long AI_APP_TTL_MS=45_000L;
+    private final Map<String,IslandItem> aiAppItems=new LinkedHashMap<>();
+    private final Map<String,Long> aiAppUpdatedAt=new LinkedHashMap<>();
+    private final Set<String> aiAppResumed=new HashSet<>();
+    private boolean aiReceiverRegistered;
+    private final Runnable aiAppExpiry=this::requestRefresh;
+    private final BroadcastReceiver aiStateReceiver=new BroadcastReceiver(){
+        @Override public void onReceive(Context ignored,Intent intent){
+            if(intent==null||!ACTION_AI_STATE.equals(intent.getAction()))return;
+            onAiStateBroadcast(intent);
+        }
+    };
     private final BroadcastReceiver receiver=new BroadcastReceiver(){
         @Override public void onReceive(Context ignored,Intent intent){
             String action=intent.getAction();
@@ -192,6 +205,8 @@ public final class HyperIslandController implements IslandHost, AutoCloseable {
         filter.addAction(Intent.ACTION_USER_PRESENT);filter.addAction(Intent.ACTION_CONFIGURATION_CHANGED);
         try{context.registerReceiver(receiver,filter,null,main,Context.RECEIVER_NOT_EXPORTED);receiverRegistered=true;}
         catch(RuntimeException failure){Log.w(TAG,"Screen observation unavailable",failure);}
+        try{context.registerReceiver(aiStateReceiver,new IntentFilter(ACTION_AI_STATE),null,main,Context.RECEIVER_EXPORTED);aiReceiverRegistered=true;}
+        catch(RuntimeException failure){Log.w(TAG,"AI hook receiver unavailable",failure);}
         requestRefresh();
     }
     public void setWindowAdapter(WindowAdapter adapter){onMain(()->{
@@ -348,12 +363,121 @@ public final class HyperIslandController implements IslandHost, AutoCloseable {
         ongoingCallStartMs=startMs;ongoingCallAppName=appName;ongoingCallIntent=intent;ongoingCallNowbarData=nowbarData;
         requestRefresh();
     });}
+    private void onAiStateBroadcast(Intent intent){
+        if(closed||intent==null)return;
+        String pkg=intent.getStringExtra("pkg");
+        int style=HyperOsAiAdapter.resolveStyle(pkg,null,null,null);
+        if(style==HyperOsAiAdapter.STYLE_NONE)return;
+        if(intent.hasExtra("fg")){
+            boolean fg=intent.getBooleanExtra("fg",false);
+            if(fg){
+                aiAppResumed.add(pkg);
+                if(window!=null&&window.isExpanded()&&!HyperOsActivityLaunch.isLaunching(window.view())){
+                    window.collapse();
+                }
+            }else{
+                aiAppResumed.remove(pkg);
+            }
+        }
+        if(intent.hasExtra("active")){
+            boolean active=intent.getBooleanExtra("active",false);
+            String key="hyperos:ai:"+pkg;
+            if(!active){
+                aiAppItems.remove(key);
+                aiAppUpdatedAt.remove(key);
+            }else{
+                IslandItem item=new IslandItem(key);
+                item.kind=IslandItem.Kind.LIVE;
+                item.packageName=pkg;
+                item.claude=true;
+                item.assistantStyle=style;
+                item.accent=HyperOsAiAdapter.accentColor(style);
+                item.pillColor=0xff000000;
+                item.iconTint=0xffffffff;
+                item.trailingColor=item.accent;
+                item.postTime=System.currentTimeMillis();
+                item.contentVersion=++version;
+                String appLabel=HyperOsAiAdapter.appLabel(style);
+                String state=clampText(intent.getStringExtra("state"),24);
+                if(state==null||state.isEmpty())state="Generating";
+                String title=clampText(intent.getStringExtra("title"),80);
+                String subtitle=clampText(intent.getStringExtra("subtitle"),120);
+                item.claudeState=state;
+                item.title=title!=null&&!title.isEmpty()?title:appLabel;
+                item.subtitle=subtitle!=null&&!subtitle.isEmpty()?subtitle:state;
+                item.claudeQuestion=item.title.toString();
+                String[] rawSteps=intent.getStringArrayExtra("steps");
+                if(rawSteps!=null&&rawSteps.length>0){
+                    int count=Math.min(6,rawSteps.length);
+                    String[] steps=new String[count];
+                    for(int i=0;i<count;i++)steps[i]=clampText(rawSteps[i],96);
+                    item.claudeStages=steps;
+                }
+                int done=intent.getIntExtra("done",-1);
+                int total=intent.getIntExtra("total",-1);
+                if(total>0&&done>=0){
+                    item.claudeTasks=total;
+                    item.progress=Math.max(0f,Math.min(1f,done/(float)total));
+                    item.trailingText=done+"/"+total;
+                    item.trailing=IslandItem.Trailing.TEXT;
+                    item.overline=appLabel+" · "+done+"/"+total;
+                }else{
+                    item.trailingText=state;
+                    item.trailing=IslandItem.Trailing.CLAUDE;
+                    item.overline=appLabel;
+                }
+                if(context!=null){
+                    decorateApp(context,item);
+                    item.icon=item.appIcon;
+                    item.iconIsImage=item.appIcon!=null;
+                    try{
+                        Intent launch=context.getPackageManager().getLaunchIntentForPackage(pkg);
+                        if(launch!=null){
+                            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            item.contentIntent=PendingIntent.getActivity(context,pkg.hashCode(),launch,
+                                PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+                        }
+                    }catch(Throwable ignored){}
+                }
+                aiAppItems.put(key,item);
+                aiAppUpdatedAt.put(key,SystemClock.uptimeMillis());
+            }
+        }
+        requestRefresh();
+    }
+    private static String clampText(String s,int max){
+        if(s==null)return null;
+        String t=s.trim();
+        return t.length()>max?t.substring(0,max):t;
+    }
     private void refreshNow(){
         refreshPosted=false;if(closed)return;
         main.removeCallbacks(pausedMediaExpiry);
         main.removeCallbacks(flyInReveal);
+        main.removeCallbacks(aiAppExpiry);
         updateKeyguard();
         long now=SystemClock.uptimeMillis();List<IslandItem> all=new ArrayList<>(notifications.values());
+        long nextAiExpiry=Long.MAX_VALUE;
+        java.util.Iterator<Map.Entry<String,IslandItem>> aiIter=aiAppItems.entrySet().iterator();
+        while(aiIter.hasNext()){
+            Map.Entry<String,IslandItem> entry=aiIter.next();
+            Long updated=aiAppUpdatedAt.get(entry.getKey());
+            if(updated==null||now-updated>=AI_APP_TTL_MS){
+                aiIter.remove();
+                aiAppUpdatedAt.remove(entry.getKey());
+            }else{
+                nextAiExpiry=Math.min(nextAiExpiry,updated+AI_APP_TTL_MS-now);
+                String aiPkg=entry.getValue().packageName;
+                boolean coveredByNotif=false;
+                for(IslandItem notifItem:notifications.values()){
+                    if(notifItem.claude&&java.util.Objects.equals(aiPkg,notifItem.packageName)){coveredByNotif=true;break;}
+                }
+                if(!coveredByNotif)all.add(entry.getValue());
+            }
+        }
+        if(nextAiExpiry!=Long.MAX_VALUE){
+            main.postDelayed(aiAppExpiry,Math.max(100L,nextAiExpiry+50L));
+        }
         if(screenRecordingKnown)all.removeIf(item->item.kind==IslandItem.Kind.RECORDING&&("com.android.systemui".equals(item.packageName)||"com.samsung.android.app.smartcapture".equals(item.packageName)));
         if(screenRecording!=null){
             for(IslandItem notification:notifications.values())if(notification.kind==IslandItem.Kind.RECORDING&&("com.android.systemui".equals(notification.packageName)||"com.samsung.android.app.smartcapture".equals(notification.packageName))){
@@ -566,6 +690,7 @@ public final class HyperIslandController implements IslandHost, AutoCloseable {
             if(ongoingCallInForeground&&(ongoingCallPkg==null||ongoingCallPkg.equals(pkg)||TELECOM_CALL_PACKAGES.contains(pkg)))return true;
             if(fg!=null&&TELECOM_CALL_PACKAGES.contains(pkg)&&TELECOM_CALL_PACKAGES.contains(fg))return true;
         }
+        if(item.claude&&pkg!=null&&aiAppResumed.contains(pkg))return true;
         if(fg==null&&pipPackages.isEmpty())return false;
         if(item.isMedia)return fg!=null&&(fg.equals(pkg)||fg.equals(creator));
         if(fg!=null&&item.assistantStyle==HyperOsAiAdapter.STYLE_GEMINI
@@ -1346,7 +1471,7 @@ public final class HyperIslandController implements IslandHost, AutoCloseable {
     }
     private void onMain(Runnable action){if(Looper.myLooper()==main.getLooper())action.run();else main.post(action);}
     @Override public void close(){onMain(()->{
-        if(closed)return;closed=true;main.removeCallbacks(refresh);main.removeCallbacks(flyInReveal);main.removeCallbacks(pausedMediaExpiry);main.removeCallbacks(clearOptimisticForeground);HyperOsIncomingCalls.reportHidden();
+        if(closed)return;closed=true;main.removeCallbacks(refresh);main.removeCallbacks(flyInReveal);main.removeCallbacks(pausedMediaExpiry);main.removeCallbacks(aiAppExpiry);main.removeCallbacks(clearOptimisticForeground);HyperOsIncomingCalls.reportHidden();
         previouslyHiddenByForeground.clear();deferredFlyIn.clear();pendingAbsorbKeys.clear();activeExitPackages=Collections.emptySet();oaController=null;lastExitSignature=null;
         if(window!=null)window.detach();if(bluetooth!=null)bluetooth.close();
         if(torch!=null)torch.close();if(charging!=null)charging.close();
@@ -1357,7 +1482,9 @@ public final class HyperIslandController implements IslandHost, AutoCloseable {
         if(sessions!=null&&mediaRegistered)try{sessions.removeOnActiveSessionsChangedListener(sessionListener);}catch(RuntimeException ignored){}
         for(MediaBinding binding:media.values())try{binding.controller.unregisterCallback(binding);}catch(RuntimeException ignored){}media.clear();
         if(receiverRegistered)try{context.unregisterReceiver(receiver);}catch(RuntimeException ignored){}
+        if(aiReceiverRegistered)try{context.unregisterReceiver(aiStateReceiver);}catch(RuntimeException ignored){}
         if(settingsRegistered)try{context.getContentResolver().unregisterContentObserver(settingsObserver);}catch(RuntimeException ignored){}
+        aiAppItems.clear();aiAppUpdatedAt.clear();aiAppResumed.clear();
         notifications.clear();ongoingNotifications.clear();notificationTokens.clear();mediaNotifications.clear();notificationNativeKeys.clear();nativeKeyAliases.clear();
         visible=Collections.emptyList();owned=Collections.emptyList();foregroundHidden=Collections.emptyList();statusBar=null;changedPresentation();
     });}

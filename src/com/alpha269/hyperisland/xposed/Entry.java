@@ -15,6 +15,8 @@ public final class Entry implements IXposedHookLoadPackage {
                 OneUiHooks.install(parameter.classLoader,new HyperIslandWindow());installed=true;
             }else if(HyperOsAlarmHooks.APP.equals(parameter.packageName)) {
                 HyperOsAlarmHooks.install(parameter.classLoader);installed=true;
+            }else if(HyperOsAiAppHooks.supports(parameter.packageName)) {
+                HyperOsAiAppHooks.install(parameter.packageName,parameter.classLoader);installed=true;
             }
         }catch(Throwable failure){android.util.Log.e("HyperIsland","Module setup failed",failure);}
     }

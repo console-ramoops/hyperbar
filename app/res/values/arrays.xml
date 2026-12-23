@@ -4,5 +4,8 @@
         <item>com.android.systemui</item>
         <item>com.samsung.android.incallui</item>
         <item>com.sec.android.app.clockpackage</item>
+        <item>com.anthropic.claude</item>
+        <item>com.openai.chatgpt</item>
+        <item>com.google.android.apps.antigravity</item>
     </string-array>
 </resources>
